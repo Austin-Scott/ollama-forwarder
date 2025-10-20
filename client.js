@@ -65,6 +65,7 @@ const cfg = loadConfig(
 
 const timeoutMs = Number(cfg.UPSTREAM_TIMEOUT_MS) || 600000;
 const upstreamBase = new URL(cfg.UPSTREAM_URL);
+const healthUrl = new URL("/health", upstreamBase);
 
 const logLevels = ["silent", "error", "warn", "info", "debug"];
 const levelIdx = Math.max(0, logLevels.indexOf(String(cfg.LOG_LEVEL).toLowerCase()));
@@ -217,3 +218,38 @@ http.createServer((req, res) => {
 }).listen(Number(cfg.PORT), () => {
   console.log(`[ollama-client-proxy] listening on :${cfg.PORT} → ${cfg.UPSTREAM_URL}`);
 });
+
+const healthHeaders = new Headers();
+if (cfg.CLIENT_TOKEN) healthHeaders.set("authorization", `Bearer ${cfg.CLIENT_TOKEN}`);
+if (cfg.UPSTREAM_AUTH) healthHeaders.set("x-upstream-auth", cfg.UPSTREAM_AUTH);
+
+async function pingUpstreamHealth() {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const opts = { method: "GET", headers: healthHeaders, signal: controller.signal };
+    if (String(cfg.IGNORE_TLS_ERRORS).toLowerCase() === "true" && healthUrl.protocol === "https:") {
+      opts.agent = new https.Agent({ rejectUnauthorized: false });
+    }
+    const res = await fetch(healthUrl, opts);
+    if (!res.ok) {
+      log.warn(`[client:health] upstream responded with ${res.status}`);
+    } else {
+      log.debug(`[client:health] upstream healthy (${res.status})`);
+    }
+  } catch (err) {
+    if (err.name === "AbortError") {
+      log.warn(`[client:health] upstream health check timed out after ${timeoutMs}ms`);
+    } else {
+      log.warn(`[client:health] upstream health check failed: ${err}`);
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+pingUpstreamHealth().catch(() => {});
+const interval = setInterval(() => {
+  pingUpstreamHealth().catch(() => {});
+}, 10000);
+if (interval.unref) interval.unref();
